@@ -5,6 +5,13 @@
 #include <QDebug>
 #include <QLabel>
 
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QSqlError>
+#include <QDir>
+#include <QFileDialog>
+#include <QFile>
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
@@ -16,10 +23,69 @@ MainWindow::MainWindow(QWidget *parent)
     setupCentralWidget(); // Настройка центрального виджета
     setupToolBar(); // Настраиваем меню
     setupComboBox(); // Настраиваем ComboBox-ы
+    initDatabase(); // Инициализируем БД
     this->seedData(); // Загружаем тестовые данные
     updateTable(); // Обновляем таблицу
     // Подключаем кнопку сохранения
     connect(ui->saveButton, &QPushButton::clicked, this, &MainWindow::onSaveClicked);
+    connect(ui->selectImageButton, &QPushButton::clicked, this, &MainWindow::onImageSelected);
+}
+
+void MainWindow::onImageSelected(){
+    QString filePath = QFileDialog::getOpenFileName(this,
+        "Выберите изображение", "", "Images (*.png *.jpg *.jpeg *.webp)");
+    if (filePath.isEmpty()) return;
+    // Создаем папку "images" рядом с программой, если её нет
+    QDir imagesDir(QDir(PROJECT_PATH).filePath("images"));
+    if (!imagesDir.exists()) {
+        imagesDir.mkpath(".");
+    }
+    // Генерируем уникальное имя файла (чтобы не перезаписать чужое фото)
+    QString fileName = "plant_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".jpg";
+    QString destPath = imagesDir.filePath(fileName);
+
+    // Копируем файл
+    if (QFile::copy(filePath, destPath)) {
+        // Сохраняем ОТНОСИТЕЛЬНЫЙ путь (только имя папки и файла)
+        m_currentImagePath = "images/" + fileName;
+        // Показываем превью в панели
+        QPixmap pixmap(destPath);
+        ui->imagePreview->setPixmap(pixmap.scaled(150, 150,
+                Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        qDebug() << "Фото скопировано в:" << destPath;
+    } else {
+        QMessageBox::warning(this, "Ошибка", "Не удалось скопировать файл!");
+    }
+}
+
+void MainWindow::initDatabase()
+{
+    // Инициализация подключения (например, для SQLite)
+    m_db = QSqlDatabase::addDatabase("QSQLITE");
+    // Указываем путь к файлу БД (рядом с исполняемым файлом)
+    QString dbPath = QDir(PROJECT_PATH).filePath("plants.db");
+    m_db.setDatabaseName(dbPath);
+    // Открываем
+    if (!m_db.open()) {
+        qDebug() << "Ошибка открытия БД:" << m_db.lastError().text();
+        QMessageBox::critical(this, "Ошибка", "Не удалось открыть базу данных!");
+        return;
+    }
+    // Создаем таблицу, если её нет
+    QSqlQuery query;
+    QString createTableQuery = R"(
+        CREATE TABLE IF NOT EXISTS plants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            species TEXT NOT NULL,
+            light INTEGER,
+            watering INTEGER,
+            image_path TEXT,
+            last_watered TEXT
+        )
+    )";
+    if (!query.exec(createTableQuery)) {
+        qDebug() << "Ошибка создания таблицы:" << query.lastError().text();
+    }
 }
 
 void MainWindow::setupComboBox(){
@@ -105,7 +171,8 @@ void MainWindow::updateTable(){
 
         // Вставляем изображение
         QLabel *imageLabel = new QLabel();
-        QPixmap pixmap(plant.imagePath());
+        QString fullPath = QDir(PROJECT_PATH).filePath(plant.imagePath());
+        QPixmap pixmap(fullPath);
         imageLabel->setPixmap(pixmap.scaled(120, 120,
                 Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
         // Выравниваем по центру
@@ -118,23 +185,20 @@ void MainWindow::updateTable(){
 
 // Тестовые данные
 void MainWindow::seedData(){
-    QString periwinkleImage = ":/images/images/periwinkle.jpg";
-    QString oleanderImage = ":/images/images/oleander.jpg";
-    QString kaktusImage = ":/images/images/kaktus.jpg";
-    QString orangeImage = ":/images/images/orange.jpg";
+    m_plants.clear(); // Очищаем текущий список в памяти
+    QSqlQuery query("SELECT id, species, light, watering, image_path, last_watered FROM plants");
+    while (query.next()) {
+        Plant p;
+        p.setId(query.value(0).toInt());
+        p.setSpecies(query.value(1).toString());
+        p.setLight(static_cast<LightRequirement>(query.value(2).toInt()));
+        p.setWatering(static_cast<WateringFrequency>(query.value(3).toInt()));
+        p.setImagePath(query.value(4).toString());
+        p.setLastWateredDate(query.value(5).toDate()); // если добавишь QDate в Plant
+        m_plants.append(p);
+    }
 
-    Plant periwinkle(m_plants.size() + 1, "Барвинок малый", LightRequirement::High, WateringFrequency::Moderate,
-        periwinkleImage);
-    m_plants.append(periwinkle);
-    Plant oleander(m_plants.size() + 1, "Олеандр", LightRequirement::High, WateringFrequency::Moderate,
-                     oleanderImage);
-    m_plants.append(oleander);
-    Plant kaktus(m_plants.size() + 1, "Кактус домашний", LightRequirement::High, WateringFrequency::Rare,
-                   kaktusImage);
-    m_plants.append(kaktus);
-    Plant orange(m_plants.size() + 1, "Апельсин Корругато", LightRequirement::High, WateringFrequency::Frequent,
-                 orangeImage);
-    m_plants.append(orange);
+    qDebug() << "Загружено растений из БД:" << m_plants.size();
 }
 
 // Добавить растение
@@ -164,6 +228,8 @@ void MainWindow::onDeleteClicked()
     }
     // Берем имя растения
     QString plantName = m_plants[row].species();
+    int plantId = m_plants[row].id(); // ID для удаления
+    QSqlQuery query;
     auto reply = QMessageBox::question(
         this, "Подтверждение",
         QString("Вы точно хотите удалить %1?").arg(plantName),
@@ -171,8 +237,16 @@ void MainWindow::onDeleteClicked()
 
     // Если нажали "Да"
     if (reply == QMessageBox::Yes) {
-        m_plants.removeAt(row); // Удаляем из списка
-        updateTable();          // Обновляем таблицу
+        // m_plants.removeAt(row); // Удаляем из списка
+        // updateTable();          // Обновляем таблицу
+        query.prepare("DELETE FROM plants WHERE id = :id");
+        query.bindValue(":id", plantId);
+        if (!query.exec()) {
+            QMessageBox::critical(this, "Ошибка", "Не удалось удалить: " + query.lastError().text());
+            return;
+        }
+        seedData(); // Перезагружаем из БД
+        updateTable();
         //checkWateringReminders(); // Обновляем уведомления (вдруг удалили "просроченное")
     }
 }
@@ -192,16 +266,16 @@ void MainWindow::onEditClicked(){
 
     // Заполняем Dock панель
     ui->editSpecies->setText(plant.species());
-
     // Выставляем нужный индекс в ComboBox
     int lightData = static_cast<int>(plant.light());
     ui->lightCombo->setCurrentIndex(ui->lightCombo->findData(lightData));
-
     int waterData = static_cast<int>(plant.watering());
     ui->waterCombo->setCurrentIndex(ui->waterCombo->findData(waterData));
-
     // Меняем текст кнопки
     ui->saveButton->setText("Обновить");
+
+    // Меняем preview картинки
+    //ui->imagePreview.s
 
     // Показываем панель
     ui->dockEditor->show();
@@ -217,28 +291,41 @@ void MainWindow::onSaveClicked(){
     }
     int lightData = ui->lightCombo->currentData().toInt();
     int waterData = ui->waterCombo->currentData().toInt();
-    LightRequirement light = static_cast<LightRequirement>(lightData);
-    WateringFrequency water = static_cast<WateringFrequency>(waterData);
+    QSqlQuery query;
 
     if(m_editingRow == -1){
-        // Режим создания
-        Plant p;
-        p.setSpecies(species);
-        p.setId(m_plants.size()+1);
-        p.setLight(light);
-        p.setWatering(water);
-        // Устанавливаем изображение - заглушку
-        QString emptyImage = ":/images/images/empty_image.svg";
-        p.setImagePath(emptyImage);
-        m_plants.append(p);
+        // Режим создания        
+        query.prepare("INSERT INTO plants (species, light, watering, image_path) "
+                      "VALUES (:species, :light, :watering, :image_path)");
+        query.bindValue(":species", species);
+        query.bindValue(":light", lightData);
+        query.bindValue(":watering", waterData);
+        query.bindValue(":image_path", m_currentImagePath);
+        if (!query.exec()) {
+            QMessageBox::critical(this, "Ошибка", "Не удалось добавить растение: " + query.lastError().text());
+            return;
+        }
+        // Получаем ID только что добавленной записи (нужно для Plant в памяти)
+        int newId = query.lastInsertId().toInt();
+        qDebug() << "Добавлено растение с ID:" << newId;
     }else{
         // Режим редактирования
-        Plant& p = m_plants[m_editingRow];
-        p.setSpecies(species);
-        p.setLight(light);
-        p.setWatering(water);
+        int currentId = m_plants[m_editingRow].id();
+        query.prepare("UPDATE plants SET species = :species, light = :light, watering = :watering, "
+                      "image_path = :image_path WHERE id = :id");
+        query.bindValue(":species", species);
+        query.bindValue(":light", lightData);
+        query.bindValue(":watering", waterData);
+        query.bindValue(":id", currentId);
+        query.bindValue(":image_path", m_currentImagePath);
+        if (!query.exec()) {
+            QMessageBox::critical(this, "Ошибка", "Не удалось обновить растение: " + query.lastError().text());
+            return;
+        }
         m_editingRow = -1; // Сбрасываем флаг
     }
+    // Перезагружаем данные из БД и обновляем таблицу
+    seedData();
     updateTable(); // Обновляем таблицу
     // checkWateringReminders();
     ui->dockEditor->hide();
